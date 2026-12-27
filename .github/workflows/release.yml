@@ -1,0 +1,162 @@
+# GitHub release with the prebuilt libraries, then pub.dev. See RELEASING.md.
+#
+# A pushed v* tag releases. A manual run is a dry run: it builds, packages and
+# runs `dart pub publish --dry-run`, but creates no release, publishes nothing
+# and pushes nothing.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the versions (and, on a tag, that it matches them)
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          source native/versions.env
+          pubspec=$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml)
+          constant=$(sed -n "s/^const String packageVersion = '\(.*\)';$/\1/p" lib/src/release_info.dart)
+          revision=$(sed -n "s/^const String tinyasrRevision = '\(.*\)';$/\1/p" lib/src/release_info.dart)
+          echo "pubspec.yaml: $pubspec, release_info.dart: $constant, ref: $GITHUB_REF_NAME"
+          if [ -z "$pubspec" ] || [ "$pubspec" != "$constant" ]; then
+            echo "error: the versions in pubspec.yaml and lib/src/release_info.dart must match" >&2
+            exit 1
+          fi
+          if [ "$revision" != "$TINYASR_REV" ]; then
+            echo "error: tinyasrRevision and TINYASR_REV (native/versions.env) must match" >&2
+            exit 1
+          fi
+          if [ "$EVENT" = push ] && [ "$GITHUB_REF_NAME" != "v$pubspec" ]; then
+            echo "error: the tag must be v$pubspec" >&2
+            exit 1
+          fi
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: build/out
+          merge-multiple: true
+
+      - name: Package the release assets
+        run: tool/package_release.sh build/release
+
+      - name: Take the release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml)
+          awk -v v="$version" '/^## / { found = ($2 == v); next } found' CHANGELOG.md > build/release-notes.md
+          if ! grep -q '[^[:space:]]' build/release-notes.md; then
+            echo "error: CHANGELOG.md has no '## $version' section" >&2
+            exit 1
+          fi
+          cat build/release-notes.md
+
+      - name: Create a draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(--draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file build/release-notes.md)
+          case "$GITHUB_REF_NAME" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" "${args[@]}" build/release/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: build/release
+          if-no-files-found: error
+
+  publish:
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    environment: ${{ github.event_name == 'push' && 'pub.dev' || '' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # Also sets up the OIDC token for pub.dev.
+      - uses: dart-lang/setup-dart@v1
+
+      - run: dart pub get --no-example
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: build/release
+
+      # Before anything that downloads: the build hook needs the assets public.
+      - name: Publish the GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+
+      - name: Write the native hashes
+        run: tool/update_native_hashes.sh build/release/SHA256SUMS
+
+      - name: Commit the native hashes
+        id: hashes
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet -- lib/src/native_hashes.dart; then
+            git commit -m "chore: native hashes for $(sed -n 's/^version:[[:space:]]*/v/p' pubspec.yaml)" lib/src/native_hashes.dart
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the pub.dev package
+        run: dart pub publish --dry-run
+
+      # pub.dev takes OIDC publishing only for a package that exists, so the
+      # first version is published by hand with this variable unset.
+      - name: Publish to pub.dev
+        if: github.event_name == 'push' && vars.PUB_PUBLISH_ENABLED == 'true'
+        run: dart pub publish --force
+
+      - name: Put the hash commit on main
+        if: github.event_name == 'push' && steps.hashes.outputs.sha != ''
+        env:
+          HASH_COMMIT: ${{ steps.hashes.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout -B main origin/main
+          git cherry-pick "$HASH_COMMIT"
+          git push origin main

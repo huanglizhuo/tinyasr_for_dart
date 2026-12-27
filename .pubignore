@@ -1,0 +1,13 @@
+# Files kept out of the published package (replaces .gitignore here).
+build/
+.cache/
+.dart_tool/
+/pubspec.lock
+.DS_Store
+*.iml
+.idea/
+.github/
+docs/
+AGENTS.md
+tool/
+example/build/

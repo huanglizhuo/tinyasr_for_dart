@@ -1,0 +1,107 @@
+# Builds the native libraries, then tests the package and builds the example.
+# release.yml reuses it (workflow_call) and takes the native-* artifacts.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Literal `ci-` prefix, not github.workflow: under workflow_call that is the
+  # caller's name ("release"), which would make this group equal to
+  # release.yml's own group and deadlock the release.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned Rust and NDK
+        run: |
+          source native/versions.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+
+      - run: native/build.sh android
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-android
+          path: build/out
+          if-no-files-found: error
+
+  apple:
+    needs: android
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned Rust
+        run: |
+          source native/versions.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+
+      - run: native/build.sh apple
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-apple
+          path: build/out
+          if-no-files-found: error
+
+      # For the example's APK.
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-android
+          path: build/out
+
+      - uses: subosito/flutter-action@v2
+        with:
+          # Its Dart must satisfy the sdk constraint of example/pubspec.yaml.
+          flutter-version: 3.50.3
+          channel: stable
+
+      - name: Get dependencies
+        run: |
+          dart pub get --no-example
+          (cd example && flutter pub get)
+
+      - name: Check formatting
+        run: dart format --output=none --set-exit-if-changed .
+
+      - name: Analyze the package
+        run: dart analyze --fatal-infos
+
+      - name: Cache the test models
+        uses: actions/cache@v4
+        with:
+          path: .cache/models
+          key: models-${{ hashFiles('tool/test_models.sh') }}
+
+      - name: Test the package
+        run: |
+          tool/test_models.sh
+          dart test
+
+      - name: Analyze and test the example
+        working-directory: example
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Build the example
+        working-directory: example
+        run: |
+          flutter build macos --debug
+          flutter build ios --simulator --debug
+          flutter build apk --debug

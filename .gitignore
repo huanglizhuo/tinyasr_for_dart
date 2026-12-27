@@ -1,0 +1,7 @@
+build/
+.cache/
+.dart_tool/
+/pubspec.lock
+.DS_Store
+*.iml
+.idea/

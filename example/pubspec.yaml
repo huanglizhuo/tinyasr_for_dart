@@ -1,0 +1,35 @@
+name: tinyasr_example
+description: "Demo of tinyasr_for_dart: on-device speech recognition."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.3
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  path_provider: ^2.1.7
+  file_picker: ^13.6.3
+  record: ^7.2.0
+  tinyasr_for_dart:
+    path: ..
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/jfk.wav
+
+# Use the libraries built by native/build.sh in this checkout.
+hooks:
+  user_defines:
+    tinyasr_for_dart:
+      local_build_dir: ../build/out

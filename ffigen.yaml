@@ -1,0 +1,20 @@
+# dart run ffigen --config ffigen.yaml   (after native/build.sh, which fetches
+# the upstream headers into build/upstream)
+name: TinyAsrBindings
+description: Bindings for tinyasr.h and tinylid.h.
+output: lib/src/ffi/bindings.g.dart
+ffi-native:
+  asset-id: 'package:tinyasr_for_dart/src/ffi/bindings.g.dart'
+headers:
+  entry-points:
+    - build/upstream/include/tinyasr.h
+    - build/upstream/include/tinylid.h
+  include-directives:
+    - '**/tinyasr.h'
+    - '**/tinylid.h'
+functions:
+  include: ['tinyasr_.*', 'tinylid_.*']
+comments: false
+preamble: |
+  // Generated from tinyasr (https://github.com/dkaraush/tinyasr), GPL-3.0-or-later.
+  // ignore_for_file: type=lint

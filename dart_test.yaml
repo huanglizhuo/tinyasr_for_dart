@@ -1,0 +1,2 @@
+# The engine tests load real models and share the CPU.
+concurrency: 1
