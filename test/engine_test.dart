@@ -80,6 +80,15 @@ int Function(_Nothing) _one() =>
 int Function(_Nothing) _die() =>
     (_) => Isolate.exit();
 
+List<SpeechEvent> Function(SpeechState) _pushMissingSession() =>
+    (s) => s.pushSession(999, Float32List(0));
+
+List<SpeechEvent> Function(SpeechState) _finishMissingSession() =>
+    (s) => s.finishSession(999);
+
+(List<Word>, double) Function(SpeechState) _pushMissingFile() =>
+    (s) => s.pushFile(999, Float32List(0), false);
+
 void main() {
   final jfk = _jfk();
   final long = Float32List(jfk.length * 3)
@@ -207,6 +216,61 @@ void main() {
       await stream.finish();
     });
 
+    test('cancels a large burst of audio promptly', () async {
+      // Baseline single chunk on this machine so slow CPUs/CI don't flake.
+      final warm = await asr.startStream(language: 'en');
+      warm.events.listen((_) {});
+      warm.add(jfk);
+      final warmSw = Stopwatch()..start();
+      await warm.cancel();
+      final chunkSeconds = warmSw.elapsedMicroseconds / 1e6;
+
+      final stream = await asr.startStream(language: 'en');
+      final events = stream.events.toList();
+      for (var i = 0; i < 100; i++) {
+        stream.add(jfk);
+      }
+      final clock = Stopwatch()..start();
+      await stream.cancel();
+      final seconds = clock.elapsedMicroseconds / 1e6;
+      print('burst cancel of 100 chunks: ${seconds.toStringAsFixed(3)} s');
+      expect(seconds, lessThan(max(10, chunkSeconds * 6)));
+      await events;
+      expect(() => stream.add(jfk), throwsStateError);
+      await stream.finish();
+      await stream.cancel();
+    });
+
+    test(
+      'cancel during pending finish still closes and frees promptly',
+      () async {
+        final warm = await asr.startStream(language: 'en');
+        warm.events.listen((_) {});
+        warm.add(jfk);
+        final warmSw = Stopwatch()..start();
+        await warm.cancel();
+        final chunkSeconds = warmSw.elapsedMicroseconds / 1e6;
+
+        final stream = await asr.startStream(language: 'en');
+        final events = stream.events.toList();
+        for (var i = 0; i < 50; i++) {
+          stream.add(jfk);
+        }
+        final clock = Stopwatch()..start();
+        final finishing = stream.finish();
+        final cancelling = stream.cancel();
+        await Future.wait([finishing, cancelling, events]);
+        final seconds = clock.elapsedMicroseconds / 1e6;
+        print(
+          'cancel during finish of 50 chunks: ${seconds.toStringAsFixed(3)} s',
+        );
+        expect(seconds, lessThan(max(10, chunkSeconds * 6)));
+        expect(() => stream.add(jfk), throwsStateError);
+        await stream.finish();
+        await stream.cancel();
+      },
+    );
+
     test('runs two streams next to transcriptions', () async {
       final order = <int>[];
       final results = await Future.wait([
@@ -315,5 +379,61 @@ void main() {
     await Future.wait([detector.dispose(), detector.dispose()]);
     expect((await pending)?.code, 'en');
     await expectLater(detector.detect(jfk), _asrError);
+  });
+
+  test('bounds language detection to the first minute', () async {
+    final detector = await LanguageDetector.load(
+      modelPath: _lid,
+      vadPath: _vad,
+      threads: 2,
+    );
+    addTearDown(detector.dispose);
+    const minute = 60 * 16000;
+    final longAudio = Float32List(300 * 16000)..setAll(0, jfk);
+    final firstMinute = await detector.detect(
+      Float32List.sublistView(longAudio, 0, minute),
+    );
+    final clock = Stopwatch()..start();
+    final found = await detector.detect(longAudio);
+    final seconds = clock.elapsedMicroseconds / 1e6;
+    print('300 s language detect: ${seconds.toStringAsFixed(3)} s');
+    expect(seconds, lessThan(3));
+    expect(found?.code, 'en');
+    expect(found?.code, firstMinute?.code);
+
+    final lateInWindow = Float32List(300 * 16000)..setAll(40 * 16000, jfk);
+    expect((await detector.detect(lateInWindow))?.code, 'en');
+    final afterWindow = Float32List(300 * 16000)..setAll(70 * 16000, jfk);
+    expect(await detector.detect(afterWindow), isNull);
+  });
+
+  test('rejects non-positive thread counts before spawning workers', () async {
+    await expectLater(
+      TinyAsr.load(modelPath: _model, vadPath: _vad, threads: 0),
+      throwsArgumentError,
+    );
+    await expectLater(
+      TinyAsr.load(modelPath: _model, vadPath: _vad, threads: -2),
+      throwsArgumentError,
+    );
+    await expectLater(
+      LanguageDetector.load(modelPath: _lid, vadPath: _vad, threads: 0),
+      throwsArgumentError,
+    );
+  });
+
+  test('worker rejects unknown file and session ids cleanly', () async {
+    final worker = await Worker.spawn(SpeechState.new);
+    addTearDown(worker.close);
+    final unknown = throwsA(
+      isA<TinyAsrException>().having(
+        (e) => e.message,
+        'message',
+        'Unknown or closed file/session',
+      ),
+    );
+    await expectLater(worker.call(_pushMissingSession()), unknown);
+    await expectLater(worker.call(_finishMissingSession()), unknown);
+    await expectLater(worker.call(_pushMissingFile()), unknown);
   });
 }

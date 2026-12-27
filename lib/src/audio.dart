@@ -22,6 +22,8 @@ Float32List pcm16ToFloat(Uint8List bytes) {
 
 /// Decodes a WAV file (PCM 8/16/24/32 bit or 32-bit float, any channel count
 /// and rate) to 16 kHz mono. Throws `TinyAsrException` on anything else.
+/// Large files or resampling are CPU-heavy synchronous work: on a UI thread
+/// call it from an isolate (such as `compute`).
 Float32List decodeWav(Uint8List bytes) {
   final data = ByteData.sublistView(bytes);
   String id(int at) => String.fromCharCodes(bytes, at, at + 4);
@@ -105,10 +107,9 @@ Float32List decodeWav(Uint8List bytes) {
 const _lobes = 24, _steps = 512;
 
 /// Band-limited resampling to [sampleRate] with a Blackman-windowed sinc.
-Float32List _resample(Float32List input, int rate) {
-  // Cutoff relative to the input's Nyquist, a little under the lower of the
-  // two so that the filter has rolled off where aliasing would begin.
-  final cutoff = 0.89 * min(1.0, sampleRate / rate);
+final Float64List _sincTable = _buildTable();
+
+Float64List _buildTable() {
   final table = Float64List(_lobes * _steps + 2);
   table[0] = 1;
   for (var i = 1; i < _lobes * _steps; i++) {
@@ -116,6 +117,14 @@ Float32List _resample(Float32List input, int rate) {
     final w = x / _lobes;
     table[i] = sin(x) / x * (0.42 + 0.5 * cos(w) + 0.08 * cos(2 * w));
   }
+  return table;
+}
+
+Float32List _resample(Float32List input, int rate) {
+  // Cutoff relative to the input's Nyquist, a little under the lower of the
+  // two so that the filter has rolled off where aliasing would begin.
+  final cutoff = 0.89 * min(1.0, sampleRate / rate);
+  final table = _sincTable;
   final half = _lobes / cutoff;
   final out = Float32List(input.length * sampleRate ~/ rate);
   for (var i = 0; i < out.length; i++) {

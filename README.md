@@ -17,8 +17,13 @@ ships this package is subject to the GPL. See [License](#license).
 | Android | API 24 | arm64-v8a, armeabi-v7a (NEON), x86_64 |
 | iOS | 13.0 | arm64 device; arm64 and x64 simulator |
 | macOS | 11.0 | arm64, x64 |
+| Linux | Ubuntu 22.04+ (glibc 2.34+) | x64, arm64 |
+| Windows | Windows 10+ | x64, arm64 |
+| Web | Browsers with WebAssembly SIMD | single-thread WASM |
 
-Needs Dart 3.10+ (Flutter 3.38+). Web, Windows and Linux are not supported yet.
+Needs Dart 3.10+ (Flutter 3.38+). Native platforms use FFI and prebuilt dynamic
+libraries; Web runs upstream WebAssembly in a dedicated Web Worker. The bundled
+`example/` app targets Android, iOS and macOS.
 
 As a data point, 11 s of audio took about 0.1–0.14 s on an Apple silicon Mac.
 
@@ -168,6 +173,41 @@ The mirror serves the `<name>.gz` files. Downloads are checked against the
 official sha256 whatever the address. This does not change where the build
 downloads the native library from.
 
+## Web
+
+On Web there is no `dart:ffi` and no filesystem. Inference runs single-threaded
+in a dedicated Web Worker from `.wasm` modules bundled with the package (so the
+first build does not need to download them separately on Web), with relaxed SIMD
+and plain SIMD128 fallbacks.
+
+Paths passed to `TinyAsr.load` and `LanguageDetector.load` are fetchable URLs
+(relative asset paths, `https:` URLs or `blob:` URLs) or the virtual paths
+returned by the Web `ModelStore`. `ModelStore` on Web takes a namespace string
+instead of a `Directory`; it downloads with `fetch`, checks sha256, gunzips with
+`DecompressionStream` and persists unpacked models in Cache Storage:
+
+```dart
+// Web only (e.g. behind kIsWeb in a Flutter app):
+final store = ModelStore('models');
+final model = await store.download(
+  ModelCatalog.speech.firstWhere((m) => m.name == 'en-ru-uk.tzf'),
+);
+final vad = await store.download(ModelCatalog.vad);
+final asr = await TinyAsr.load(modelPath: model.path, vadPath: vad.path);
+// samples is a 16 kHz mono Float32List from decodeWav or pcm16ToFloat.
+print((await asr.transcribe(samples, language: 'en')).text);
+await asr.dispose();
+```
+
+- Cross-origin model URLs and mirrors must send CORS headers
+  (`Access-Control-Allow-Origin`, and `Content-Range` exposed for resume).
+- Persisted Cache Storage models are loaded asynchronously; `await store.ready`
+  before relying on `store.list()` or `store.installed()` right after page load.
+- Web inference is single-threaded per `TinyAsr`/`LanguageDetector`; each
+  instance runs in its own Web Worker and `dispose()` terminates it, reclaiming
+  all WebAssembly memory. `ModelStore.import` on Web accepts a URL or `blob:`
+  object URL (for `<input type=file>`, pass `URL.createObjectURL(file)`).
+
 ## App permissions
 
 | Platform | Needed for downloading models | Needed for the microphone |
@@ -205,7 +245,10 @@ or `zh-Hans`.
 - Audio is 16 kHz mono. `decodeWav` converts WAV files; mp3, m4a and other
   compressed formats are not decoded.
 - No audio recording.
-- No Web, Windows or Linux yet.
+- `decodeWav` is synchronous CPU work; run large or non-16 kHz WAV decoding in an
+  isolate (`compute`/`Isolate.run`) on native platforms, or a Worker on Web.
+- `LanguageDetector.detect` reads the first 60 seconds of audio. Always call
+  `dispose()` on models and detectors; Web also releases its worker on dispose.
 
 ## License
 

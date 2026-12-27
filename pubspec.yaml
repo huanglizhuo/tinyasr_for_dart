@@ -2,7 +2,7 @@ name: tinyasr_for_dart
 description: >-
   On-device speech recognition for Dart and Flutter, in 70+ languages with
   ~35 MB models. Live and file transcription, backed by native tinyasr builds.
-version: 0.1.0
+version: 0.2.0
 repository: https://github.com/huanglizhuo/tinyasr_for_dart
 issue_tracker: https://github.com/huanglizhuo/tinyasr_for_dart/issues
 topics: [speech-recognition, speech-to-text, asr, ffi, offline]
@@ -11,6 +11,9 @@ platforms:
   android:
   ios:
   macos:
+  linux:
+  windows:
+  web:
 
 environment:
   sdk: ^3.10.0
@@ -34,3 +37,8 @@ hooks:
   user_defines:
     tinyasr_for_dart:
       local_build_dir: build/out
+
+flutter:
+  assets:
+    - assets/web/tinyasr.wasm
+    - assets/web/tinyasr-relaxed.wasm

@@ -1,10 +1,7 @@
 import 'dart:async';
-import 'dart:ffi';
-import 'dart:io';
+import 'dart:collection';
 import 'dart:math';
 import 'dart:typed_data';
-
-import 'package:ffi/ffi.dart';
 
 import 'audio.dart';
 import 'engine_worker.dart';
@@ -44,11 +41,13 @@ class TinyAsr {
     String? paragraphModelPath,
     int? threads,
   }) async {
-    final count = _threadCount(threads);
+    if (threads != null && threads < 1) {
+      throw ArgumentError.value(threads, 'threads', 'must be at least 1');
+    }
     final worker = await Worker.spawn(SpeechState.new);
     try {
       final languages = await worker.call(
-        _load(modelPath, vadPath, paragraphModelPath, count),
+        _load(modelPath, vadPath, paragraphModelPath, threads),
       );
       return TinyAsr._(worker, List.unmodifiable(languages));
     } catch (_) {
@@ -57,7 +56,8 @@ class TinyAsr {
     }
   }
 
-  /// Version of the native library.
+  /// Version of the native library. The first call loads the native library
+  /// synchronously, so prefer calling [TinyAsr.load] before user interaction.
   static int get engineVersion => tinyasr_version();
 
   /// The codes the model accepts as `language`.
@@ -164,6 +164,10 @@ class SpeechStream {
   final TinyAsr _model;
   final int _id;
   final _events = StreamController<SpeechEvent>();
+  final _queue = ListQueue<Float32List>();
+  var _inFlight = 0;
+  var _cancelled = false;
+  Completer<void>? _idle;
   Future<void>? _done;
   TinyAsrException? _failure;
 
@@ -171,22 +175,18 @@ class SpeechStream {
   /// buffered until it is listened to.
   Stream<SpeechEvent> get events => _events.stream;
 
-  /// Adds audio, in pieces of any size.
+  /// Adds audio, in pieces of any size. At most one chunk runs in the worker
+  /// at a time; audio fed faster than recognition is buffered locally and
+  /// discarded by [cancel], keeping cancel latency bounded.
   void add(Float32List samples) {
     _model._checkAlive();
     if (_failure != null) throw _failure!;
-    if (_done != null) {
+    if (_done != null || _cancelled) {
       throw StateError('add() after finish() or cancel()');
     }
     // A copy: sending a view would send its whole buffer.
-    _model._worker
-        .call(_pushSession(_id, Float32List.fromList(samples)))
-        .then(
-          _emit,
-          onError: (Object e) {
-            _abort(e as TinyAsrException);
-          },
-        );
+    _queue.add(Float32List.fromList(samples));
+    _drain();
   }
 
   /// Recognizes the audio still pending; completes after the last event has
@@ -199,20 +199,64 @@ class SpeechStream {
   /// Stops without recognizing the rest.
   Future<void> cancel() {
     if (_events.isClosed) return Future.value();
+    _cancelled = true;
+    _queue.clear();
+    _wake();
     _close();
-    // While finishing, the session is freed by that request.
+    // While finishing the last pass, the session is freed by that request.
     return _done ??= _free();
+  }
+
+  void _drain() {
+    while (!_cancelled &&
+        _failure == null &&
+        _inFlight < 1 &&
+        _queue.isNotEmpty) {
+      final samples = _queue.removeFirst();
+      _inFlight++;
+      _model._worker
+          .call(_pushSession(_id, samples))
+          .then(
+            (events) {
+              _inFlight--;
+              _emit(events);
+              _drain();
+            },
+            onError: (Object e) {
+              _inFlight--;
+              _abort(e is TinyAsrException ? e : TinyAsrException('$e'));
+            },
+          );
+    }
+    if (_queue.isEmpty && _inFlight == 0) _wake();
+  }
+
+  void _wake() {
+    final idle = _idle;
+    _idle = null;
+    idle?.complete();
   }
 
   Future<void> _finish() async {
     try {
+      while (!_cancelled && _failure == null) {
+        if (_queue.isEmpty && _inFlight == 0) break;
+        final idle = _idle = Completer<void>();
+        await idle.future;
+      }
+      if (_failure != null) throw _failure!;
+      if (_cancelled) {
+        await _free();
+        return;
+      }
       final events = await _model._worker.call(_finishSession(_id));
       if (_failure != null) throw _failure!;
       _emit(events);
       _close();
-    } on TinyAsrException catch (e) {
-      _abort(e);
-      rethrow;
+    } catch (e) {
+      final error = e is TinyAsrException ? e : TinyAsrException('$e');
+      _abort(error);
+      throw error;
     }
   }
 
@@ -220,7 +264,7 @@ class SpeechStream {
     if (_model._disposing != null) return;
     try {
       await _model._worker.call(_freeSession(_id));
-    } on TinyAsrException {
+    } catch (_) {
       // The isolate is gone, and the session with it.
     }
   }
@@ -230,16 +274,24 @@ class SpeechStream {
   }
 
   void _close() {
+    if (_events.isClosed) return;
     _model._streams.remove(this);
     // Not awaited: it completes only once someone listens.
     _events.close();
   }
 
   void _abort(TinyAsrException error) {
-    if (_events.isClosed) return;
+    _queue.clear();
+    if (_failure != null) {
+      _wake();
+      return;
+    }
     _failure = error;
-    _events.addError(error);
-    _close();
+    _wake();
+    if (!_events.isClosed) {
+      _events.addError(error);
+      _close();
+    }
     _free();
   }
 }
@@ -259,11 +311,13 @@ class LanguageDetector {
     required String vadPath,
     int? threads,
   }) async {
-    final count = _threadCount(threads);
+    if (threads != null && threads < 1) {
+      throw ArgumentError.value(threads, 'threads', 'must be at least 1');
+    }
     final worker = await Worker.spawn(DetectorState.new);
     try {
       final languages = await worker.call(
-        _loadDetector(modelPath, vadPath, count),
+        _loadDetector(modelPath, vadPath, threads),
       );
       return LanguageDetector._(worker, List.unmodifiable(languages));
     } catch (_) {
@@ -276,7 +330,8 @@ class LanguageDetector {
   List<String> get languages => _languages;
 
   /// The likeliest of [candidates] (by default: of [languages]), or null when
-  /// there is no speech. A minute from the start of a recording is enough.
+  /// there is no speech. Only the first 60 seconds are read: a minute from the
+  /// start of a recording is enough, and bounds VAD work and memory.
   Future<DetectedLanguage?> detect(
     Float32List samples, {
     List<String>? candidates,
@@ -299,7 +354,7 @@ List<String> Function(SpeechState) _load(
   String model,
   String vad,
   String? paragraph,
-  int threads,
+  int? threads,
 ) =>
     (s) => s.load(model, vad, paragraph, threads);
 
@@ -343,7 +398,7 @@ void Function(SpeechState) _freeSession(int id) =>
 List<String> Function(DetectorState) _loadDetector(
   String model,
   String vad,
-  int threads,
+  int? threads,
 ) =>
     (s) => s.load(model, vad, threads);
 
@@ -352,58 +407,3 @@ DetectedLanguage? Function(DetectorState) _detect(
   String? candidates,
 ) =>
     (s) => s.detect(samples, candidates);
-
-/// [requested], or the number of performance cores.
-int _threadCount(int? requested) {
-  if (requested != null) {
-    if (requested < 1) {
-      throw ArgumentError.value(requested, 'threads', 'must be at least 1');
-    }
-    return requested;
-  }
-  if (Platform.isMacOS || Platform.isIOS) return _appleCores() ?? 2;
-  if (Platform.isAndroid) return _androidBigCores() ?? 2;
-  return 2;
-}
-
-int? _appleCores() => using((arena) {
-  final sysctl = DynamicLibrary.process()
-      .lookupFunction<
-        Int Function(
-          Pointer<Utf8>,
-          Pointer<Int32>,
-          Pointer<Size>,
-          Pointer<Void>,
-          Size,
-        ),
-        int Function(
-          Pointer<Utf8>,
-          Pointer<Int32>,
-          Pointer<Size>,
-          Pointer<Void>,
-          int,
-        )
-      >('sysctlbyname');
-  final value = arena<Int32>();
-  final size = arena<Size>()..value = sizeOf<Int32>();
-  final name = 'hw.perflevel0.physicalcpu'.toNativeUtf8(allocator: arena);
-  final failed = sysctl(name, value, size, nullptr, 0) != 0;
-  return failed || value.value < 1 ? null : value.value;
-});
-
-/// The cores whose capacity is at least 90% of the largest one.
-int? _androidBigCores() {
-  final capacities = <int>[];
-  try {
-    for (var cpu = 0; ; cpu++) {
-      final file = File('/sys/devices/system/cpu/cpu$cpu/cpu_capacity');
-      if (!file.existsSync()) break;
-      capacities.add(int.tryParse(file.readAsStringSync().trim()) ?? 0);
-    }
-  } on FileSystemException {
-    return null;
-  }
-  final largest = capacities.fold(0, max);
-  if (largest == 0) return null;
-  return capacities.where((c) => c * 10 >= largest * 9).length;
-}

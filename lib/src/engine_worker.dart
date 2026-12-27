@@ -7,10 +7,12 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'audio.dart';
 import 'ffi/bindings.g.dart';
 import 'types.dart';
 
@@ -185,8 +187,10 @@ class SpeechState implements WorkerState {
     String modelPath,
     String vadPath,
     String? paragraphModelPath,
-    int threads,
+    int? threads,
   ) => using((arena) {
+    tinyasr_version();
+    final count = _threadCount(threads);
     final err = arena<Char>(_errorSize);
     _models = tinyasr_load_file(
       _string(modelPath, arena),
@@ -206,7 +210,7 @@ class SpeechState implements WorkerState {
             0) {
       throw TinyAsrException(_dart(err));
     }
-    tinyasr_set_threads(_models, threads);
+    tinyasr_set_threads(_models, count);
     return [
       for (var i = 0; i < tinyasr_lang_count(_models); i++)
         _dart(tinyasr_lang(_models, i)),
@@ -241,7 +245,10 @@ class SpeechState implements WorkerState {
   /// position in seconds.
   (List<Word>, double) pushFile(int id, Float32List samples, bool last) =>
       using((arena) {
-        final file = _files[id]!;
+        final file = _files[id];
+        if (file == null) {
+          throw const TinyAsrException('Unknown or closed file/session');
+        }
         if (samples.isNotEmpty) {
           tinyasr_file_push(file, _floats(samples, arena), samples.length);
         }
@@ -293,7 +300,10 @@ class SpeechState implements WorkerState {
   });
 
   List<SpeechEvent> pushSession(int id, Float32List samples) => using((arena) {
-    final session = _sessions[id]!;
+    final session = _sessions[id];
+    if (session == null) {
+      throw const TinyAsrException('Unknown or closed file/session');
+    }
     if (samples.isEmpty) return const [];
     return _events(
       tinyasr_session_push(session, _floats(samples, arena), samples.length),
@@ -302,7 +312,11 @@ class SpeechState implements WorkerState {
 
   /// Also frees the session.
   List<SpeechEvent> finishSession(int id) {
-    final events = _events(tinyasr_session_finish(_sessions[id]!));
+    final session = _sessions[id];
+    if (session == null) {
+      throw const TinyAsrException('Unknown or closed file/session');
+    }
+    final events = _events(tinyasr_session_finish(session));
     freeSession(id);
     return events;
   }
@@ -328,7 +342,9 @@ class DetectorState implements WorkerState {
   Pointer<TinylidModel> _model = nullptr;
 
   /// Returns the languages the model knows.
-  List<String> load(String modelPath, String vadPath, int threads) {
+  List<String> load(String modelPath, String vadPath, int? threads) {
+    tinyasr_version();
+    final count = _threadCount(threads);
     final Uint8List model, vad;
     try {
       model = File(modelPath).readAsBytesSync();
@@ -348,7 +364,7 @@ class DetectorState implements WorkerState {
         throw TinyAsrException('Not a Silero VAD model: $vadPath');
       }
     });
-    tinylid_set_threads(_model, threads);
+    tinylid_set_threads(_model, count);
     return [
       for (var i = 0; i < tinylid_num_languages(_model); i++)
         _dart(tinylid_language(_model, i)),
@@ -358,13 +374,18 @@ class DetectorState implements WorkerState {
   DetectedLanguage? detect(Float32List samples, String? candidates) =>
       using((arena) {
         if (samples.isEmpty) return null;
+        final audio = Float32List.sublistView(
+          samples,
+          0,
+          min(samples.length, sampleRate * 60),
+        );
         const size = 32;
         final language = arena<Char>(size);
         final probability = arena<Float>();
         final result = tinylid_detect(
           _model,
-          _floats(samples, arena),
-          samples.length,
+          _floats(audio, arena),
+          audio.length,
           _string(candidates, arena),
           language,
           size,
@@ -383,4 +404,66 @@ class DetectorState implements WorkerState {
     if (_model != nullptr) tinylid_free(_model);
     _model = nullptr;
   }
+}
+
+/// [requested], or the number of performance cores.
+int _threadCount(int? requested) {
+  if (requested != null) {
+    if (requested < 1) {
+      throw ArgumentError.value(requested, 'threads', 'must be at least 1');
+    }
+    return requested;
+  }
+  if (Platform.isMacOS || Platform.isIOS) return _appleCores() ?? 2;
+  if (Platform.isAndroid) return _androidBigCores() ?? 2;
+  if (Platform.isLinux) {
+    final big = _androidBigCores();
+    if (big != null) return big;
+  }
+  if (Platform.isLinux || Platform.isWindows) {
+    return min(8, max(1, Platform.numberOfProcessors));
+  }
+  return 2;
+}
+
+int? _appleCores() => using((arena) {
+  final sysctl = DynamicLibrary.process()
+      .lookupFunction<
+        Int Function(
+          Pointer<Utf8>,
+          Pointer<Int32>,
+          Pointer<Size>,
+          Pointer<Void>,
+          Size,
+        ),
+        int Function(
+          Pointer<Utf8>,
+          Pointer<Int32>,
+          Pointer<Size>,
+          Pointer<Void>,
+          int,
+        )
+      >('sysctlbyname');
+  final value = arena<Int32>();
+  final size = arena<Size>()..value = sizeOf<Int32>();
+  final name = 'hw.perflevel0.physicalcpu'.toNativeUtf8(allocator: arena);
+  final failed = sysctl(name, value, size, nullptr, 0) != 0;
+  return failed || value.value < 1 ? null : value.value;
+});
+
+/// The cores whose capacity is at least 90% of the largest one.
+int? _androidBigCores() {
+  final capacities = <int>[];
+  try {
+    for (var cpu = 0; ; cpu++) {
+      final file = File('/sys/devices/system/cpu/cpu$cpu/cpu_capacity');
+      if (!file.existsSync()) break;
+      capacities.add(int.tryParse(file.readAsStringSync().trim()) ?? 0);
+    }
+  } on FileSystemException {
+    return null;
+  }
+  final largest = capacities.fold(0, max);
+  if (largest == 0) return null;
+  return capacities.where((c) => c * 10 >= largest * 9).length;
 }

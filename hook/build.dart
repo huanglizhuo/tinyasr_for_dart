@@ -12,7 +12,11 @@ void main(List<String> args) => build(args, (input, output) async {
   if (!input.config.buildCodeAssets) return;
   final code = input.config.code;
   final target = _target(code);
-  final ext = code.targetOS == OS.android ? 'so' : 'dylib';
+  final ext = switch (code.targetOS) {
+    OS.android || OS.linux => 'so',
+    OS.windows => 'dll',
+    _ => 'dylib',
+  };
 
   Uri? library;
   final localDir = input.userDefines.path('local_build_dir');
@@ -53,10 +57,14 @@ String _target(CodeConfig code) {
     (OS.android, Architecture.arm64) => 'android-arm64',
     (OS.android, Architecture.arm) => 'android-arm',
     (OS.android, Architecture.x64) => 'android-x64',
+    (OS.linux, Architecture.x64) => 'linux-x64',
+    (OS.linux, Architecture.arm64) => 'linux-arm64',
+    (OS.windows, Architecture.x64) => 'windows-x64',
+    (OS.windows, Architecture.arm64) => 'windows-arm64',
     _ => throw BuildError(
       message:
-          'tinyasr_for_dart does not support ${os.name} ${arch.name} yet '
-          '(Android, iOS and macOS only).',
+          'tinyasr_for_dart does not support ${os.name} ${arch.name} '
+          '(Android, iOS, macOS, Linux and Windows only).',
     ),
   };
 }

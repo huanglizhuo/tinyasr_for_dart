@@ -8,8 +8,9 @@ https://github.com/dkaraush/tinyasr
 Commit 39021c5372df3d311c9968583c60331e03ab097b
 License: GPL-3.0-or-later (text in LICENSE)
 
-The prebuilt libtinyasr libraries attached to this package's GitHub releases are
-built from that commit by native/build.sh. They also contain parts of the Rust
+The prebuilt libtinyasr libraries attached to this package's GitHub releases and
+the tinyasr.wasm / tinyasr-relaxed.wasm modules bundled in assets/web/ are
+built from that commit by native/build.sh (including target wasm). They also contain parts of the Rust
 standard library (MIT or Apache-2.0, https://github.com/rust-lang/rust). The
 official models downloaded at run time come from
 https://huggingface.co/TelegramMessenger/TinyASR (GPL-3.0).

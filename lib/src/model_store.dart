@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 
 import 'model_catalog.dart';
+import 'model_header.dart';
 import 'types.dart';
 
 /// A model file in a [ModelStore], ready to load.
@@ -83,7 +84,7 @@ class ModelStore {
     await directory.create(recursive: true);
     final target = _path(model.name);
     final part = File('$target.gz.part');
-    final temp = _path('.tmp-${model.name}');
+    final temp = _path('.tmp-${model.name}-$pid-${Random().nextInt(1 << 32)}');
 
     // A complete .part is left when the app stopped before unpacking.
     if (!part.existsSync() || part.lengthSync() != model.downloadBytes) {
@@ -121,6 +122,15 @@ class ModelStore {
       ..findProxy = HttpClient.findProxyFromEnvironment
       // The sha256 is of the bytes as served, even if labelled gzip-encoded.
       ..autoUncompress = false;
+    // Cancelled callers cannot interrupt a stalled socket read on their own;
+    // closing the shared client only happens once no waiter is left.
+    final timer = Timer.periodic(const Duration(milliseconds: 200), (_) {
+      try {
+        job.check();
+      } on CancelledException {
+        client.close(force: true);
+      }
+    });
     try {
       // The second attempt is for a .part the server cannot continue.
       for (var attempt = 0; attempt < 2; attempt++) {
@@ -174,7 +184,13 @@ class ModelStore {
         return;
       }
       throw TinyAsrException('cannot download $url: bad range responses');
+    } on Object {
+      // A forced client close surfaces as a socket error; report cancellation
+      // only when every waiter is gone, keeping network errors otherwise.
+      job.check();
+      rethrow;
     } finally {
+      timer.cancel();
       client.close(force: true);
     }
   }
@@ -237,7 +253,8 @@ class ModelStore {
     _remove(_path('.tmp-$name'));
   }
 
-  String _path(String name) => '${directory.path}/$name';
+  String _path(String name) =>
+      '${directory.path}${Platform.pathSeparator}$name';
 }
 
 /// One download, shared by every caller asking for the same model.
@@ -293,21 +310,41 @@ class _Waiter {
 /// No model is close to this; it stops a hostile .gz from filling the disk.
 const _maxUnpacked = 512 * 1024 * 1024;
 
-bool _isFileName(String name) =>
-    name.isNotEmpty &&
-    name != '.' &&
-    name != '..' &&
-    !name.contains(RegExp(r'[/\\\x00]'));
+bool _isFileName(String name) {
+  if (name.isEmpty ||
+      name == '.' ||
+      name == '..' ||
+      name.endsWith('.') ||
+      name.endsWith(' ') ||
+      name.contains(RegExp(r'[/\\\x00]'))) {
+    return false;
+  }
+  // Windows refuses these device names with or without an extension.
+  final dot = name.indexOf('.');
+  final stem = dot == -1 ? name : name.substring(0, dot);
+  return !_windowsDevices.hasMatch(stem);
+}
+
+final _windowsDevices = RegExp(
+  r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])$',
+  caseSensitive: false,
+);
 
 bool _isTemporary(String name) =>
     name.startsWith('.') || name.endsWith('.part');
 
-String _baseName(String path) =>
-    path.substring(path.lastIndexOf(Platform.pathSeparator) + 1);
+String _baseName(String path) {
+  final slash = path.lastIndexOf('/');
+  final backslash = path.lastIndexOf(r'\');
+  return path.substring((slash > backslash ? slash : backslash) + 1);
+}
 
 void _remove(String path) {
-  final file = File(path);
-  if (file.existsSync()) file.deleteSync();
+  try {
+    File(path).deleteSync();
+  } on FileSystemException {
+    // Already gone.
+  }
 }
 
 String _importName(String source, ModelKind kind) {
@@ -373,9 +410,14 @@ Future<(ModelKind, List<String>)> _unpackImport(String source, String temp) =>
 void _readChunks(String path, void Function(Uint8List) onChunk) {
   final input = File(path).openSync();
   try {
+    var length = 0;
     while (true) {
       final chunk = input.readSync(64 * 1024);
       if (chunk.isEmpty) break;
+      length += chunk.length;
+      if (length > _maxUnpacked) {
+        throw const TinyAsrException('file is too large for a model');
+      }
       onChunk(chunk);
     }
   } finally {
@@ -456,66 +498,8 @@ class _UnpackSink implements Sink<List<int>> {
 (ModelKind, List<String>) _inspect(String path) {
   final file = File(path).openSync();
   try {
-    final head = file.readSync(12);
-    final text = String.fromCharCodes(head);
-    if (text.startsWith(RegExp('TZF[1-7]'))) {
-      if (text[3] == '1' || text[3] == '2') {
-        throw const TinyAsrException(
-          'TZF1 and TZF2 speech models do not name their languages; '
-          'use a newer model file',
-        );
-      }
-      file.setPositionSync(4);
-      return (ModelKind.speech, _languages(file));
-    }
-    if (text.startsWith('TPAR4\x00\x00\x00')) {
-      return (ModelKind.paragraphs, const []);
-    }
-    if (text.startsWith('TLID')) return (ModelKind.languageId, const []);
-    // ONNX: field 1 (ir_version), then field 2 (producer_name) = "silero".
-    if (head.length == 12 &&
-        head[0] == 0x08 &&
-        text.substring(2, 10) == '\x12\x06silero') {
-      return (ModelKind.vad, const []);
-    }
-    throw const TinyAsrException('not a model file');
+    return parseModelHeader(file.readSync(64 * 1024));
   } finally {
     file.closeSync();
   }
-}
-
-/// Reads the settings of a TZF3+ header: u32 count of (str, i32), then u32
-/// count of (str, str), where str is u16 length + UTF-8, all little-endian.
-/// Lengths come from the file: a short read ends every loop.
-List<String> _languages(RandomAccessFile file) {
-  const bad = TinyAsrException('damaged speech model header');
-  Uint8List bytes(int n) {
-    final b = file.readSync(n);
-    if (b.length != n) throw bad;
-    return b;
-  }
-
-  int u16() => ByteData.sublistView(bytes(2)).getUint16(0, Endian.little);
-  int u32() => ByteData.sublistView(bytes(4)).getUint32(0, Endian.little);
-  String str() => utf8.decode(bytes(u16()), allowMalformed: true);
-
-  int? count;
-  for (var i = u32(); i > 0; i--) {
-    final key = str();
-    final value = u32(); // i32; a negative one fails the range check
-    if (key == 'n_langs') count = value;
-  }
-  if (count == null || count < 1 || count > 256) throw bad;
-  final names = List<String?>.filled(count, null);
-  for (var i = u32(); i > 0; i--) {
-    final key = str();
-    final value = str();
-    final match = RegExp(r'^lang\.(\d{1,3})$').firstMatch(key);
-    if (match == null) continue;
-    final k = int.parse(match[1]!);
-    if (k >= count) continue;
-    if (value.isEmpty || value.length > 64) throw bad;
-    names[k] = value;
-  }
-  return [for (final name in names) name ?? (throw bad)];
 }

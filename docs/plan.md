@@ -2,7 +2,7 @@
 
 目标：Dart/Flutter 包，封装 [tinyasr](https://github.com/dkaraush/tinyasr)，在 Android、iOS、macOS 上能下载官方模型、导入用户自有模型、识别语音；附 Flutter demo；发布到 GitHub 公开仓库 `huanglizhuo/tinyasr_for_dart` 和 pub.dev。
 
-许可证 GPL-3.0-or-later（跟随上游，模型同样是 GPL）。不含 Web、Windows、Linux；不含录音和 mp3/m4a 解码。
+许可证 GPL-3.0-or-later（跟随上游，模型同样是 GPL）。0.1.0 不含 Web、Windows、Linux；0.2.0 已扩展支持 Linux、Windows 和 Web（见 README 与 CHANGELOG）。不含录音和 mp3/m4a 解码。
 
 ## 结构
 

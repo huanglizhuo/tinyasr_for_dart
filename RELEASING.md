@@ -1,7 +1,8 @@
 # Releasing tinyasr_for_dart
 
-A release is a GitHub release with eight native libraries
-(`libtinyasr-<target>.<dylib|so>`) and `SHA256SUMS`, and the pub.dev package
+A release is a GitHub release with twelve native libraries
+(`libtinyasr-<target>.<dylib|so|dll>`), the two WebAssembly modules
+(`tinyasr.wasm`, `tinyasr-relaxed.wasm`) and `SHA256SUMS`, and the pub.dev package
 whose `lib/src/native_hashes.dart` pins those libraries. The hashes exist only
 after the build, so the package is published from a commit made after the tag.
 

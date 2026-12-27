@@ -5,3 +5,5 @@ analyzer:
     - build/**
     # Needs the Flutter SDK: checked with `flutter analyze` in example/.
     - example/**
+    # Web-only entry, compiled with dart2js/dart2wasm by tool/web_smoke.mjs.
+    - tool/web_smoke.dart

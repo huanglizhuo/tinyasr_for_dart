@@ -14,8 +14,11 @@
 | Android | API 24 | arm64-v8a、armeabi-v7a（需 NEON）、x86_64 |
 | iOS | 13.0 | 真机 arm64；模拟器 arm64 和 x64 |
 | macOS | 11.0 | arm64、x64 |
+| Linux | Ubuntu 22.04+（glibc 2.34+） | x64、arm64 |
+| Windows | Windows 10+ | x64、arm64 |
+| Web | 支持 WebAssembly SIMD 的浏览器 | 单线程 WASM |
 
-需要 Dart 3.10+（Flutter 3.38+）。暂不支持 Web、Windows、Linux。
+需要 Dart 3.10+（Flutter 3.38+）。原生平台通过 FFI 加载预编译动态库；Web 在专用 Web Worker 中运行上游 WebAssembly。随附的 `example/` 示例应用仍以 Android、iOS 和 macOS 为目标平台。
 
 实测参考：在 Apple 芯片的 Mac 上，11 秒音频约用时 0.1–0.14 秒。
 
@@ -150,6 +153,27 @@ final store = ModelStore(
 
 镜像需要提供 `<name>.gz` 文件。无论地址是什么，下载内容都按官方 sha256 校验。此设置不影响构建时原生库的下载地址。
 
+## Web
+
+Web 上没有 `dart:ffi` 和文件系统，推理在专用 Web Worker 中运行单线程 WebAssembly，`.wasm` 模块随包内置（因此 Web 首次构建无需再单独下载它们），并优先使用 relaxed SIMD、回退到普通 SIMD128。
+
+传给 `TinyAsr.load` 和 `LanguageDetector.load` 的路径可以是浏览器可 fetch 的 URL（相对资源路径、`https:` URL 或 `blob:` URL），也可以是 Web 版 `ModelStore` 返回的虚拟路径。Web 上 `ModelStore` 的参数是命名空间字符串而非 `Directory`：用 `fetch` 下载、校验 sha256、通过 `DecompressionStream` 解压，并将解压后的模型持久化到 Cache Storage：
+
+```dart
+// 仅在 Web 上使用（例如在 Flutter 中配合 kIsWeb 分支）：
+final store = ModelStore('models');
+final model = await store.download(
+  ModelCatalog.speech.firstWhere((m) => m.name == 'en-ru-uk.tzf'),
+);
+final vad = await store.download(ModelCatalog.vad);
+final asr = await TinyAsr.load(modelPath: model.path, vadPath: vad.path);
+// samples 是由 decodeWav 或 pcm16ToFloat 得到的 16 kHz 单声道 Float32List。
+```
+
+- 跨源模型 URL 和镜像必须带 CORS 头（`Access-Control-Allow-Origin`，续传还需暴露 `Content-Range`）。
+- 缓存在 Cache Storage 的模型异步恢复；页面刷新后若立即使用 `store.list()` / `store.installed()`，请先 `await store.ready`。
+- Web 上每个 `TinyAsr` / `LanguageDetector` 都在独立的 Web Worker 中单线程运行；`dispose()` 会终止该 Worker 并回收全部 WASM 内存。Web 版 `ModelStore.import` 接受 URL 或 `blob:` 对象 URL（本地文件选择器可用 `URL.createObjectURL(file)`）。
+
 ## 应用权限
 
 | 平台 | 下载模型需要 | 使用麦克风需要 |
@@ -179,7 +203,8 @@ final store = ModelStore(
 - 一次识别只用一种语言。
 - 音频为 16 kHz 单声道。`decodeWav` 可转换 WAV 文件；不解码 mp3、m4a 等压缩格式。
 - 不支持录音。
-- 暂不支持 Web、Windows、Linux。
+- `decodeWav` 是同步 CPU 操作：原生平台大文件或非 16 kHz 重采样请在 isolate（`compute`/`Isolate.run`）中运行，Web 上建议在 Worker 中处理。
+- `LanguageDetector.detect` 只读取前 60 秒音频。请对模型和语种识别器调用 `dispose()`；Web 的 `dispose()` 也会终止 Worker 释放 WASM 内存。
 
 ## 许可证
 

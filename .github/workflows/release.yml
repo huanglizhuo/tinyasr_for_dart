@@ -113,8 +113,6 @@ jobs:
       # Also sets up the OIDC token for pub.dev.
       - uses: dart-lang/setup-dart@v1
 
-      - run: dart pub get --no-example
-
       - uses: actions/download-artifact@v4
         with:
           name: release-bundle
@@ -129,6 +127,9 @@ jobs:
 
       - name: Write the native hashes
         run: tool/update_native_hashes.sh build/release/SHA256SUMS
+
+      # After release public (or hash update on dry run) so hooks can download.
+      - run: dart pub get --no-example
 
       - name: Commit the native hashes
         id: hashes

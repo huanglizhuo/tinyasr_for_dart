@@ -40,6 +40,149 @@ jobs:
           path: build/out
           if-no-files-found: error
 
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned Rust
+        run: |
+          source native/versions.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+
+      - name: Install the aarch64 cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - run: native/build.sh linux-x64 linux-arm64
+
+      - name: Check the .so architectures
+        run: |
+          file build/out/linux-x64/libtinyasr.so build/out/linux-arm64/libtinyasr.so
+          file build/out/linux-x64/libtinyasr.so | grep -q 'x86-64'
+          file build/out/linux-arm64/libtinyasr.so | grep -Eq 'aarch64|ARM64'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-linux
+          path: build/out
+          if-no-files-found: error
+
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - run: dart pub get --no-example
+
+      - name: Cache the test models
+        uses: actions/cache@v4
+        with:
+          path: .cache/models
+          key: models-${{ hashFiles('tool/test_models.sh') }}
+
+      - name: Test the package
+        run: |
+          tool/test_models.sh
+          dart test
+
+      - name: Test Web (dart2js and dart2wasm in Chrome)
+        run: node tool/web_smoke.mjs js wasm
+
+  wasm:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned Rust
+        run: |
+          source native/versions.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+
+      - run: native/build.sh wasm
+
+      - name: Check the wasm headers
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          for name in ("tinyasr.wasm", "tinyasr-relaxed.wasm"):
+              data = Path("build/out/wasm", name).read_bytes()
+              assert data[:4] == b"\0asm" and len(data) > 100000, (name, len(data))
+          EOF
+          ls -lh build/out/wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-wasm
+          path: build/out
+          if-no-files-found: error
+
+  windows-x64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned Rust
+        shell: bash
+        run: |
+          source native/versions.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+
+      - name: Build windows-x64
+        shell: bash
+        run: |
+          native/build.sh windows-x64
+          test -f build/out/windows-x64/libtinyasr.dll
+          ls -lh build/out/windows-x64/libtinyasr.dll
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-x64
+          path: build/out
+          if-no-files-found: error
+
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - run: dart pub get --no-example
+
+      - name: Cache the test models
+        uses: actions/cache@v4
+        with:
+          path: .cache/models
+          key: models-${{ hashFiles('tool/test_models.sh') }}
+
+      - name: Test the package
+        shell: bash
+        run: |
+          tool/test_models.sh
+          dart test
+
+  windows-arm64:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned Rust
+        shell: bash
+        run: |
+          source native/versions.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+
+      - name: Build windows-arm64
+        shell: bash
+        run: |
+          native/build.sh windows-arm64
+          test -f build/out/windows-arm64/libtinyasr.dll
+          ls -lh build/out/windows-arm64/libtinyasr.dll
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-arm64
+          path: build/out
+          if-no-files-found: error
+
   apple:
     needs: android
     runs-on: xcode-27

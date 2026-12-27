@@ -169,6 +169,45 @@ void main() {
       expect(part().lengthSync(), greaterThan(0));
     });
 
+    test(
+      'cancel interrupts a stalled connection well before stall timeout',
+      () async {
+        handler = (r) => breakOff(r, stall: true);
+        await runZoned(() async {
+          final token = CancelToken();
+          final watch = Stopwatch()..start();
+          final checked = expectLater(
+            store
+                .download(entry(), cancel: token)
+                .timeout(const Duration(seconds: 3)),
+            throwsA(isA<CancelledException>()),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+          token.cancel();
+          await checked;
+          expect(watch.elapsed, lessThan(const Duration(seconds: 3)));
+          expect(part().existsSync(), isTrue);
+          expect(part().lengthSync(), greaterThan(0));
+        }, zoneValues: {#tinyasrStallTimeout: const Duration(seconds: 30)});
+      },
+    );
+
+    test('delete interrupts a stalled connection promptly', () async {
+      handler = (r) => breakOff(r, stall: true);
+      await runZoned(() async {
+        final failed = expectLater(
+          store.download(entry()).timeout(const Duration(seconds: 3)),
+          throwsA(isA<CancelledException>()),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        final watch = Stopwatch()..start();
+        await store.delete('xx.tzf').timeout(const Duration(seconds: 3));
+        expect(watch.elapsed, lessThan(const Duration(seconds: 3)));
+        await failed;
+        expect(files(), isEmpty);
+      }, zoneValues: {#tinyasrStallTimeout: const Duration(seconds: 30)});
+    });
+
     test('follows a redirect, keeping Range', () async {
       writePart(packed.sublist(0, 100));
       handler = (r) => r.uri.path.startsWith('/cdn')
@@ -314,7 +353,10 @@ void main() {
       for (final MapEntry(key: known, value: bytes) in kinds.entries) {
         final got = await store.import(source('any.bin', bytes));
         expect(got.kind, known.kind);
-        expect(got.path, '${store.directory.path}/${known.name}');
+        expect(
+          got.path,
+          '${store.directory.path}${Platform.pathSeparator}${known.name}',
+        );
         expect(got.languages, isEmpty);
       }
       expect(store.list(), hasLength(3));
@@ -377,7 +419,10 @@ void main() {
     put('../outside.tzf', model);
 
     expect(
-      [for (final m in store.list()) m.path.split('/').last],
+      [
+        for (final m in store.list())
+          m.path.replaceAll(r'\', '/').split('/').last,
+      ],
       ['a.tzf', 'b.tzf'],
     );
     expect(store.installed('a.tzf'), isNotNull);
@@ -386,6 +431,21 @@ void main() {
     }
     await expectLater(store.delete('../outside.tzf'), throwsTinyAsr);
     expect(File('${temp.path}/outside.tzf').existsSync(), isTrue);
+
+    for (final name in [
+      'CON.tzf',
+      'con',
+      'Prn.gz',
+      'AUX',
+      'nul.tzf',
+      'COM1.tzf',
+      'lpt9',
+      'trailing.',
+      'trailing ',
+    ]) {
+      expect(store.installed(name), isNull, reason: name);
+      await expectLater(store.delete(name), throwsTinyAsr, reason: name);
+    }
 
     put('a.tzf.gz.part', [1]);
     await store.delete('a.tzf');
