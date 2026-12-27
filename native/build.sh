@@ -7,6 +7,8 @@
 # The upstream sources are fetched at the pinned commit without the models
 # (a full clone is over 1 GB).
 set -euo pipefail
+# Keep git sparse-checkout patterns like /Cargo.toml out of MSYS path rewriting.
+export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/.."
 source native/versions.env
 
@@ -33,6 +35,7 @@ fetch() {
     git -C $SRC fetch -q --depth 1 --filter=blob:none origin "$TINYASR_REV"
     git -C $SRC checkout -q FETCH_HEAD
   fi
+  [ -f "$SRC/Cargo.toml" ] || { echo "upstream fetch produced no Cargo.toml" >&2; exit 1; }
   touch $SRC/.complete
 }
 
